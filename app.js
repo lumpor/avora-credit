@@ -1,5 +1,5 @@
 'use strict';
-const VERSION = '1.0.0';
+const VERSION = '1.1.0';
 
 /* ---------- small helpers ---------- */
 const $ = (s, el = document) => el.querySelector(s);
@@ -115,6 +115,12 @@ function interestDueBy(l, upto) {
   return total;
 }
 
+// Interest payments are matched to the weeks in order: arrears are covered first, and money
+// received early counts for the coming week. A week is paid once everything up to it is paid.
+const weekCovered = (l, d) => sum(loanPayments(l.id).filter(isInterest), p => p.amount) >= interestDueBy(l, d);
+// First interest day on or after `from`.
+const nextDueDay = (l, from) => (from <= l.firstDue ? l.firstDue : addDays(l.firstDue, 7 * Math.ceil(daysBetween(l.firstDue, from) / 7)));
+
 function loanStats(l) {
   const pays = loanPayments(l.id);
   const interestPaid = sum(pays.filter(isInterest), p => p.amount);
@@ -136,7 +142,9 @@ function dueEntry(l, d) {
   if (paidThatDay.length) return { loan: l, st, amount: sum(paidThatDay, p => p.amount), paid: sum(paidThatDay, p => p.amount) };
   if (l.closed || !isDueDay(l, d)) return null;
   const amount = interestOn(l, d);
-  return amount > 0 ? { loan: l, st, amount, paid: 0 } : null;
+  if (amount <= 0) return null;
+  if (weekCovered(l, d)) return { loan: l, st, amount, paid: amount, early: true };
+  return { loan: l, st, amount, paid: 0 };
 }
 
 // Close a loan once it is fully paid back (and reopen it if that payment is removed again).
@@ -224,7 +232,9 @@ function pageCollect(d) {
     const l = e.loan;
     const info = [`${peso(e.st.owed)} owed`];
     if (e.st.behind > 0) info.push(`<span class="bad">behind ${peso(e.st.behind)}</span>`);
-    const right = e.paid
+    const right = e.early
+      ? `<a class="btn small paidbtn" href="#loan/${l.id}">✓ Paid early</a>`
+      : e.paid
       ? `<button class="btn small paidbtn" data-act="unpay" data-loan="${l.id}" data-date="${d}">✓ ${peso(e.paid)}</button>`
       : `<button class="btn small ghost" data-act="payOther" data-loan="${l.id}" data-date="${d}" data-amount="${e.amount}">Other</button>
          <button class="btn small" data-act="pay" data-loan="${l.id}" data-date="${d}" data-amount="${e.amount}">${ic('check')}Paid ${peso(e.amount)}</button>`;
@@ -245,7 +255,24 @@ function pageCollect(d) {
     </div>
     ${entries.length ? `<div class="list">${rows}</div>` : '<div class="list"><div class="empty">No interest due on this day.</div></div>'}
     ${nPaid < entries.length ? `<button class="btn block" data-act="payAll" data-date="${d}">${ic('check')}Mark all as paid</button>` : ''}
+    ${isToday ? comingUp(d) : ''}
     <a class="btn ghost block" href="#loan-new">${ic('plus')}New loan</a>`;
+}
+
+// Interest due in the next 6 days, so money received early can be marked straight away.
+function comingUp(d) {
+  const rows = [...S.loans.values()].filter(l => !l.closed).map(l => ({ l, due: nextDueDay(l, addDays(d, 1)) }))
+    .filter(x => x.due <= addDays(d, 6))
+    .map(x => ({ ...x, amount: interestOn(x.l, x.due), covered: weekCovered(x.l, x.due) }))
+    .filter(x => x.amount > 0)
+    .sort((a, b) => a.due.localeCompare(b.due) || bName(a.l).localeCompare(bName(b.l)));
+  if (!rows.length) return '';
+  return `<h2>Coming up this week</h2>
+    <div class="list">${rows.map(({ l, due, amount, covered }) => `<div class="item ${covered ? 'paid' : ''}">
+      <a class="item-main" href="#loan/${l.id}"><b>${esc(bName(l))}</b><small>${peso(amount)} due ${fmtDate(due)}</small></a>
+      ${covered ? `<a class="btn small paidbtn" href="#loan/${l.id}">✓ Paid early</a>`
+        : `<button class="btn small ghost" data-act="payOther" data-loan="${l.id}" data-date="${d}" data-amount="${amount}">Other</button>
+           <button class="btn small" data-act="payEarly" data-loan="${l.id}" data-amount="${amount}">${ic('check')}Paid early</button>`}</div>`).join('')}</div>`;
 }
 
 /* ---------- page: loans / borrowers ---------- */
@@ -298,12 +325,14 @@ function pageLoan(id) {
     ['Amount lent', peso(l.principal)],
     ['Still owed', peso(st.owed)],
     ['Interest', l.closed ? '—' : `${peso(st.weekly)} a week<br><small>every ${weekday(l.firstDue)}</small>`],
+    l.closed ? null : (() => { const nd = nextDueDay(l, today());
+      return ['Next interest', `${fmtDate(nd)}${weekCovered(l, nd) ? '<br><small class="ok">already paid ✓</small>' : ''}`]; })(),
     ['Interest paid', peso(st.interestPaid)],
     ['Loan date', fmtDate(l.startDate)],
     ['First interest', fmtDate(l.firstDue)],
     ['Status', l.closed ? `Paid back ${fmtDate(l.closedOn)}` : st.behind > 0 ? `<span class="bad">Behind ${peso(st.behind)} (${st.missed} missed)</span>` : '<span class="ok">Up to date</span>'],
     ['Last payment', st.lastPayment ? fmtDate(st.lastPayment) : 'None yet'],
-  ];
+  ].filter(Boolean);
   const pays = [...st.pays].reverse();
   const payRow = p => `<div class="item"><div class="item-main"><b>${peso(p.amount)}</b>
     <small>${fmtDate(p.date)} · ${isInterest(p) ? 'interest' : 'loan paid back'}</small></div>
@@ -683,14 +712,16 @@ const ACT = {
   hideInstall: async () => { meta.hideInstall = true; await saveMeta(); render(); },
   setAmount: (d, el) => { const f = el.form; f.principal.value = d.amount; updateLoanCalc(f); },
 
-  pay: async d => { await addPayment(d.loan, d.date, num(d.amount)); render(); },
+  // A payment is dated the day the money came in, never in the future.
+  pay: async d => { await addPayment(d.loan, d.date > today() ? today() : d.date, num(d.amount)); render(); },
+  payEarly: async d => { await addPayment(d.loan, today(), num(d.amount)); toast('Marked as paid early ✓'); render(); },
   payAll: async d => {
     const unpaid = [...S.loans.values()].map(l => dueEntry(l, d.date)).filter(e => e && !e.paid);
     if (!confirm(`Mark ${unpaid.length} interest payment${unpaid.length === 1 ? '' : 's'} on ${fmtDate(d.date)} as paid, ${peso(sum(unpaid, e => e.amount))} in total?`)) return;
     for (const e of unpaid) await addPayment(e.loan.id, d.date, e.amount);
     render();
   },
-  payOther: d => paymentSheet({ title: `${bName(S.loans.get(d.loan))} — ${fmtDate(d.date)}`, loan: d.loan, date: d.date, interest: d.amount }),
+  payOther: d => paymentSheet({ title: `${bName(S.loans.get(d.loan))} — ${fmtDate(d.date)}`, loan: d.loan, date: d.date > today() ? today() : d.date, interest: d.amount }),
   unpay: async d => {
     const l = S.loans.get(d.loan);
     const pays = loanPayments(d.loan).filter(p => p.date === d.date);
